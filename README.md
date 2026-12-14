@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Unofficial iOS Chromecast experiment.** The Cast changes in this branch were generated with OpenAI Codex. [Changes and test coverage](Documentation/ios-cast-testing.md)
+
 <div align="center">
   <img alt="Swiftfin" src="./Resources/primary-wide.svg">
 
