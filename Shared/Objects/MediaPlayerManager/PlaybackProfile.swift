@@ -13,6 +13,7 @@ enum PlaybackProfile: Equatable {
 
     #if os(iOS)
     case chromecast
+    case chromecastCompatibility
     #endif
     case local(MediaPlayerType)
 
@@ -28,7 +29,7 @@ enum PlaybackProfile: Equatable {
     var requiresHLS: Bool {
         switch self {
         #if os(iOS)
-        case .chromecast:
+        case .chromecast, .chromecastCompatibility:
             true
         #endif
         case .local:
@@ -43,12 +44,13 @@ enum PlaybackProfile: Equatable {
     ) -> DeviceProfile {
         switch self {
         #if os(iOS)
-        case .chromecast:
+        case .chromecast, .chromecastCompatibility:
             // The Default Media Receiver cannot negotiate device-specific codecs.
             // HLS also lets Jellyfin select audio and burn subtitles without guessing Cast track IDs.
+            let policy: CastStreamPolicy = self == .chromecastCompatibility ? .compatibility : .standard
             var profile = DeviceProfile()
             profile.name = "Chromecast"
-            profile.maxStreamingBitrate = min(maxBitrate, 20_000_000)
+            profile.maxStreamingBitrate = policy.bitrate(requested: maxBitrate)
             profile.maxStaticBitrate = profile.maxStreamingBitrate
             profile.directPlayProfiles = []
             profile.transcodingProfiles = [
@@ -65,8 +67,8 @@ enum PlaybackProfile: Equatable {
             ]
             profile.subtitleProfiles = SubtitleProfile.build(method: .encode) { SubtitleFormat.allCases }
             let requestedResolution = configuration.maxResolution
-            let maxResolution: PlaybackResolution = requestedResolution == .max || requestedResolution.rawValue > 1080
-                ? .p1080 : requestedResolution
+            let maxResolution: PlaybackResolution = requestedResolution == .max || requestedResolution.rawValue > policy.maxHeight
+                ? (policy == .compatibility ? .p720 : .p1080) : requestedResolution
             profile.codecProfiles = [
                 CodecProfile(codec: "h264", type: .video, conditions: {
                     ProfileCondition(condition: .lessThanEqual, isRequired: true, property: .videoLevel, value: "41")
@@ -74,8 +76,8 @@ enum PlaybackProfile: Equatable {
                     ProfileCondition(condition: .equalsAny, isRequired: true, property: .videoProfile, value: "baseline|main|high")
                     ProfileCondition(condition: .equalsAny, isRequired: true, property: .videoRangeType, value: "SDR")
                     ProfileCondition(condition: .lessThanEqual, isRequired: true, property: .videoFramerate, value: "30")
-                    ProfileCondition(condition: .lessThanEqual, isRequired: true, property: .width, value: "1920")
-                    ProfileCondition(condition: .lessThanEqual, isRequired: true, property: .height, value: "1080")
+                    ProfileCondition(condition: .lessThanEqual, isRequired: true, property: .width, value: policy.maxWidth.description)
+                    ProfileCondition(condition: .lessThanEqual, isRequired: true, property: .height, value: policy.maxHeight.description)
                 }),
             ]
 

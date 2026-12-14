@@ -46,7 +46,10 @@ enum MediaPlayerItemResolver {
         }
 
         configuration.prepare(for: item, source: initialMediaSource, profile: profile)
-        let maxBitrate = try await getMaxBitrate(configuration: configuration, userSession: userSession)
+        // Cast profiles apply their own ceilings, including when the user selected Auto.
+        let maxBitrate = profile.requiresHLS
+            ? configuration.requestedBitrate.rawValue
+            : try await getMaxBitrate(configuration: configuration, userSession: userSession)
         let deviceProfile = profile.deviceProfile(
             configuration: configuration,
             maxBitrate: maxBitrate,
@@ -62,6 +65,14 @@ enum MediaPlayerItemResolver {
             playbackInfo.enableDirectPlay = false
             playbackInfo.enableDirectStream = false
             playbackInfo.enableTranscoding = true
+            playbackInfo.maxAudioChannels = 2
+            #if os(iOS)
+            if profile == .chromecastCompatibility {
+                // A failed remux can still contain unsupported video or audio.
+                playbackInfo.allowVideoStreamCopy = false
+                playbackInfo.allowAudioStreamCopy = false
+            }
+            #endif
         }
 
         playbackInfo.deviceProfile = deviceProfile
@@ -128,21 +139,25 @@ enum MediaPlayerItemResolver {
                 throw ErrorMessage("No associated play session ID")
             }
 
-            var playbackURL = try Self.streamURL(
-                item: item,
-                mediaSource: mediaSource,
-                playSessionID: playSessionID,
-                userSession: userSession,
-                logger: logger
-            )
-
+            let playbackURL: URL
             if profile.requiresHLS {
-                guard mediaSource.transcodingURL != nil,
-                      playbackURL.pathExtension.lowercased() == "m3u8",
-                      let authenticatedURL = RemotePlaybackURL.authenticated(playbackURL, accessToken: client.accessToken)
+                guard let path = mediaSource.transcodingURL,
+                      let authenticatedURL = RemotePlaybackURL.playlist(
+                          path,
+                          serverURL: client.configuration.url,
+                          accessToken: client.accessToken
+                      )
                 else { throw ErrorMessage(L10n.remotePlaybackUnavailable) }
 
                 playbackURL = authenticatedURL
+            } else {
+                playbackURL = try Self.streamURL(
+                    item: item,
+                    mediaSource: mediaSource,
+                    playSessionID: playSessionID,
+                    userSession: userSession,
+                    logger: logger
+                )
             }
 
             configuration.finish(source: mediaSource, initialSource: initialMediaSource)

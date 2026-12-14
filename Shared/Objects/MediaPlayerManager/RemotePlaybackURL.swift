@@ -10,21 +10,44 @@ import Foundation
 
 enum RemotePlaybackURL {
 
-    /// Receivers fetch media themselves and cannot use the sender's HTTP headers.
-    /// Call only with URLs resolved against the authenticated Jellyfin server.
-    static func authenticated(_ url: URL, accessToken: String?) -> URL? {
-        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              url.host != nil,
-              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+    /// The receiver cannot send the app's authorization header. Build the playlist
+    /// against the configured server only, even when Jellyfin returns an absolute URL.
+    static func playlist(_ path: String, serverURL: URL, accessToken: String?) -> URL? {
+        guard var server = URLComponents(url: serverURL, resolvingAgainstBaseURL: true),
+              let scheme = server.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = server.host, !host.isEmpty, server.user == nil, server.password == nil,
+              let stream = URLComponents(string: path), stream.user == nil, stream.password == nil,
+              stream.path.lowercased().hasSuffix(".m3u8"), !stream.path.contains("\\"),
+              !stream.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
+        else { return nil }
 
-        let hasToken = components.queryItems?.contains {
-            ["api_key", "apikey"].contains($0.name.lowercased()) && $0.value?.isEmpty == false
-        } == true
-
-        if !hasToken, let accessToken {
-            components.queryItems = (components.queryItems ?? []) + [URLQueryItem(name: "ApiKey", value: accessToken)]
+        if stream.scheme != nil || stream.host != nil {
+            let defaultPort = scheme == "https" ? 443 : 80
+            guard stream.scheme?.lowercased() == scheme,
+                  stream.host?.lowercased() == host.lowercased(),
+                  (stream.port ?? defaultPort) == (server.port ?? defaultPort) else { return nil }
         }
 
-        return components.url
+        // A reverse proxy's path may already be included in the transcoding URL.
+        let slashes = CharacterSet(charactersIn: "/")
+        let prefix = server.percentEncodedPath.trimmingCharacters(in: slashes)
+        let endpoint = stream.percentEncodedPath.trimmingCharacters(in: slashes)
+        server.percentEncodedPath = prefix.isEmpty || endpoint.hasPrefix(prefix + "/")
+            ? "/" + endpoint : "/" + prefix + "/" + endpoint
+        server.fragment = nil
+
+        // Jellyfin 12 can reject legacy api_key. Keep any media-specific token,
+        // remove aliases and empty values, and preserve the encoded stream parameters.
+        let names = ["apikey", "api_key"]
+        let items = (stream.queryItems ?? []) + (server.queryItems ?? [])
+        let provided = items.first { names.contains($0.name.lowercased()) && $0.value?.isEmpty == false }?.value
+        guard let token = provided ?? accessToken, !token.isEmpty,
+              let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
+
+        let params = (server.percentEncodedQueryItems ?? []) + (stream.percentEncodedQueryItems ?? [])
+        server.percentEncodedQueryItems = params.filter {
+            !names.contains(($0.name.removingPercentEncoding ?? $0.name).lowercased())
+        } + [URLQueryItem(name: "ApiKey", value: encodedToken)]
+        return server.url
     }
 }
