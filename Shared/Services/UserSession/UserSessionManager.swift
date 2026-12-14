@@ -151,6 +151,9 @@ final class UserSessionManager: ObservableObject {
     @MainActor
     private func stopActivePlayback() async {
         mediaPlayerManager.stop()
+        #if os(iOS)
+        ChromecastController.clearSelection()
+        #endif
     }
 
     @MainActor

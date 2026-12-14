@@ -14,7 +14,28 @@ import Foundation
 @Observable
 final class ChromecastMediaPlayer: NSObject, MediaPlayer {
 
-    let playbackProfile = PlaybackProfile.chromecast
+    private(set) var playbackProfile: PlaybackProfile
+    private var startup = CastStartup()
+    private var requestedURL: URL?
+    private var acceptedSessionID: Int?
+    private var previousSessionID: Int?
+    private var waitingForConnection: Task<Void, Never>?
+
+    var isConnected: Bool { session.connectionState == .connected }
+
+    func prepareCompatibilityRetry(for failure: CastFailure, live: Bool) -> Bool {
+        guard failure.retryAllowed(
+            compatibility: playbackProfile == .chromecastCompatibility,
+            live: live,
+            started: startup.confirmed,
+            connected: isConnected,
+            receiverBusy: session.remoteMediaClient?.mediaStatus.map { $0.playerState != .idle && !owns($0) } ?? false
+        ) else { return false }
+
+        stop()
+        playbackProfile = .chromecastCompatibility
+        return true
+    }
     let playbackLocation = MediaPlaybackLocation.remote
     let supportedRates = 0.5 ... 2.0
     let session: GCKCastSession
@@ -55,7 +76,8 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
     private var isSuspended = false
     private var handledEnd = false
 
-    init(session: GCKCastSession) {
+    init(session: GCKCastSession, compatibility: Bool = false) {
+        self.playbackProfile = compatibility ? .chromecastCompatibility : .chromecast
         self.session = session
         super.init()
     }
@@ -67,11 +89,34 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
     func load(_ item: MediaPlayerItem) {
         stop()
 
-        guard session.connectionState == .connected, let client = session.remoteMediaClient else {
-            mediaSession?.playerDidFail(ErrorMessage(L10n.castConnectionFailed), from: self)
+        // A connected Cast session can briefly precede the media channel.
+        if let client = session.remoteMediaClient, client.connected, isConnected {
+            sendLoad(item, on: client)
             return
         }
+        waitingForConnection = Task { [weak self] in
+            for _ in 0 ..< 50 {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, mediaSession?.player === self else { return }
+                if let client = session.remoteMediaClient, client.connected, isConnected {
+                    sendLoad(item, on: client)
+                    return
+                }
+            }
+            guard let self else { return }
+            mediaSession?.playerDidFail(CastFailure.connection, from: self)
+        }
+    }
 
+    private func sendLoad(_ item: MediaPlayerItem, on client: GCKRemoteMediaClient) {
+        waitingForConnection = nil
+        // A different sender may have started playback while Jellyfin negotiated the retry.
+        if playbackProfile == .chromecastCompatibility, let status = client.mediaStatus, status.playerState != .idle {
+            mediaSession?.playerDidFail(CastFailure.receiver, from: self)
+            return
+        }
+        previousSessionID = client.mediaStatus?.mediaSessionID
+        requestedURL = item.url
         self.client = client
         receiverStopped = false
         client.add(self)
@@ -84,6 +129,8 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
 
         let information = GCKMediaInformationBuilder(contentURL: item.url)
         information.contentType = "application/x-mpegURL"
+        information.hlsSegmentFormat = .TS
+        information.hlsVideoSegmentFormat = .MPEG2_TS
         information.streamType = item.baseItem.isLiveStream ? .live : .buffered
         information.streamDuration = item.baseItem.isLiveStream ? .infinity : (item.baseItem.runtime?.seconds ?? 0)
         information.metadata = metadata
@@ -102,34 +149,58 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
 
         guard self.playbackID == playbackID else { return }
 
-        loadTimeoutTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            guard let self, self.playbackID == playbackID, !isReady else { return }
-
-            mediaSession?.playerDidFail(ErrorMessage(L10n.castConnectionFailed), from: self)
-        }
+        scheduleStartupTimeout()
 
         progressTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 self?.publishPosition()
-                if self?.client?.mediaStatus?.playerState == .idle {
+                if self?.isReady == false || self?.client?.mediaStatus?.playerState == .idle {
                     self?.update(self?.client?.mediaStatus)
                 }
             }
         }
     }
 
-    private func owns(_ status: GCKMediaStatus?) -> Bool {
-        guard let playbackID else { return false }
+    private func scheduleStartupTimeout() {
+        guard let playbackID, !isReady else { return }
 
-        return Self.owns(status, playbackID: playbackID)
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            guard let self, self.playbackID == playbackID, !isReady, !isSuspended else { return }
+
+            mediaSession?.playerDidFail(CastFailure.timeout, from: self)
+        }
     }
 
-    private static func owns(_ status: GCKMediaStatus?, playbackID: String) -> Bool {
-        guard let customData = status?.mediaInformation?.customData as? [String: Any] else { return false }
+    private func owns(_ status: GCKMediaStatus?, bindSession: Bool = false) -> Bool {
+        guard let playbackID else { return false }
+        return Self.owns(status, playbackID: playbackID, requestedURL: requestedURL, acceptedSessionID: acceptedSessionID,
+                         loadAcknowledged: bindSession && loadAcknowledged, previousSessionID: previousSessionID)
+    }
 
-        return customData["playbackID"] as? String == playbackID
+    private static func owns(
+        _ status: GCKMediaStatus?,
+        playbackID: String,
+        requestedURL: URL?,
+        acceptedSessionID: Int?,
+        loadAcknowledged: Bool = false,
+        previousSessionID: Int? = nil
+    ) -> Bool {
+        guard let status else { return false }
+
+        let data = status.mediaInformation?.customData as? [String: Any]
+        return CastStartup.owns(
+            id: playbackID,
+            reportedID: data?["playbackID"] as? String,
+            contentURL: status.mediaInformation?.contentURL,
+            requestedURL: requestedURL,
+            sessionID: status.mediaSessionID,
+            acceptedSessionID: acceptedSessionID,
+            loadAcknowledged: loadAcknowledged,
+            previousSessionID: previousSessionID
+        )
     }
 
     private var canSendCommands: Bool {
@@ -164,10 +235,18 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
         transferTimeoutTask = nil
 
         let previousClient = client
+        let pendingSessionID = acceptedSessionID
+        let pendingURL = requestedURL
 
         client?.remove(self)
         client = nil
         playbackID = nil
+        waitingForConnection?.cancel()
+        waitingForConnection = nil
+        acceptedSessionID = nil
+        previousSessionID = nil
+        requestedURL = nil
+        startup = CastStartup()
         isReady = false
         loadAcknowledged = false
         awaitingStatus = false
@@ -189,20 +268,19 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
         if shouldStop, previousClient?.connected == true {
             previousClient?.stop()
         } else if let pendingLoadID, let previousClient {
-            Self.stopPendingLoad(pendingLoadID, on: previousClient)
+            Self.stopPendingLoad(pendingLoadID, sessionID: pendingSessionID, url: pendingURL, on: previousClient)
         }
 
         continuation?.resume(throwing: CancellationError())
     }
 
-    /// An in-flight LOAD can outlive dismissal. Retain only its client and identifier
-    /// until it appears, so cleanup never sends STOP against another sender's media.
-    private static func stopPendingLoad(_ playbackID: String, on client: GCKRemoteMediaClient) {
+    /// Late cleanup requires the original playback ID or an already identified session.
+    private static func stopPendingLoad(_ playbackID: String, sessionID: Int?, url: URL?, on client: GCKRemoteMediaClient) {
         Task {
             let deadline = ContinuousClock.now.advanced(by: .seconds(30))
 
             while ContinuousClock.now < deadline {
-                if client.connected, owns(client.mediaStatus, playbackID: playbackID) {
+                if client.connected, owns(client.mediaStatus, playbackID: playbackID, requestedURL: url, acceptedSessionID: sessionID) {
                     client.stop()
                     return
                 }
@@ -310,6 +388,7 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
     func connectionSuspended() {
         publishPosition()
         isSuspended = true
+        loadTimeoutTask?.cancel()
         cancelSeek()
         mediaSession?.playerDidUpdate(PlaybackState(isBuffering: true), from: self)
     }
@@ -323,10 +402,11 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
 
         // Status, rather than another LOAD, determines where the receiver continued playing.
         guard let client else {
-            mediaSession?.playerDidFail(ErrorMessage(L10n.castConnectionFailed), from: self)
+            mediaSession?.playerDidFail(CastFailure.connection, from: self)
             return
         }
 
+        scheduleStartupTimeout()
         track(client.requestStatus(), as: .status)
     }
 
@@ -347,7 +427,7 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
 
     private func update(_ status: GCKMediaStatus?) {
         guard !isSuspended, !awaitingStatus, let status, let mediaSession, mediaSession.player === self else { return }
-        guard owns(status) else {
+        guard owns(status, bindSession: true) else {
             // Another sender replaced our media. Do not stop or take control of its session.
             if isReady {
                 mediaSession.setPlaybackRequestStatus(status: .paused)
@@ -357,8 +437,18 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
         }
 
         let wasReady = isReady
-        let isActive = status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering
-        if isActive, loadAcknowledged {
+        if status.mediaSessionID > 0 { acceptedSessionID = status.mediaSessionID }
+        let response = startup.receive(
+            acknowledged: loadAcknowledged,
+            playing: status.playerState == .playing,
+            paused: status.playerState == .paused,
+            wantsPlay: mediaSession.playbackRequestStatus == .playing
+        )
+        if response == .play {
+            play()
+            return
+        }
+        if response == .ready {
             isReady = true
             loadTimeoutTask?.cancel()
             loadTimeoutTask = nil
@@ -390,8 +480,8 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
                 play()
             }
 
-            setRate(mediaSession.effectiveRate)
-        } else if !commands.values.contains(where: {
+            if mediaSession.effectiveRate != 1 { setRate(mediaSession.effectiveRate) }
+        } else if isReady, !commands.values.contains(where: {
             if case .transport = $0.command {
                 true
             } else {
@@ -420,7 +510,7 @@ final class ChromecastMediaPlayer: NSObject, MediaPlayer {
             }
 
         case .error:
-            mediaSession.playerDidFail(ErrorMessage(L10n.remotePlaybackFailed), from: self)
+            mediaSession.playerDidFail(CastFailure.receiver, from: self)
 
         case .cancelled, .interrupted:
             mediaSession.setPlaybackRequestStatus(status: .paused)
@@ -476,14 +566,14 @@ extension ChromecastMediaPlayer: @preconcurrency GCKRemoteMediaClientListener, @
     }
 
     func request(_ request: GCKRequest, didFailWithError error: GCKError) {
-        failed(request)
+        failed(request, code: error.code)
     }
 
     func request(_ request: GCKRequest, didAbortWith abortReason: GCKRequestAbortReason) {
         failed(request)
     }
 
-    private func failed(_ request: GCKRequest) {
+    private func failed(_ request: GCKRequest, code: Int? = nil) {
         guard let pending = commands.removeValue(forKey: ObjectIdentifier(request)) else { return }
 
         request.delegate = nil
@@ -495,7 +585,7 @@ extension ChromecastMediaPlayer: @preconcurrency GCKRemoteMediaClientListener, @
             if transferContinuation != nil {
                 finishTransfer(error: ErrorMessage(L10n.unableToStopRemotePlayback))
             } else {
-                mediaSession?.playerDidFail(ErrorMessage(L10n.remotePlaybackFailed), from: self)
+                mediaSession?.playerDidFail(CastFailure.load(code), from: self)
             }
 
         case let .seek(seek):
@@ -506,7 +596,7 @@ extension ChromecastMediaPlayer: @preconcurrency GCKRemoteMediaClientListener, @
             update(client?.mediaStatus)
 
         case .status:
-            mediaSession?.playerDidFail(ErrorMessage(L10n.castConnectionFailed), from: self)
+            mediaSession?.playerDidFail(CastFailure.connection, from: self)
         }
     }
 }

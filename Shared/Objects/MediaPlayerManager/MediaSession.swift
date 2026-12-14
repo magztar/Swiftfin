@@ -75,6 +75,9 @@ final class MediaSession {
 
     let id = UUID()
     var commandError: String?
+    #if os(iOS)
+    private(set) var castFailure: CastFailure?
+    #endif
     private(set) var intent: PlaybackIntent
     private(set) var isSeeking = false
     private var isAdvancingQueue = false
@@ -229,7 +232,7 @@ final class MediaSession {
     }
 
     @discardableResult
-    func attach(player: any MediaPlayer) -> Bool {
+    func attach(player: any MediaPlayer, localFallback: (any MediaPlayer)? = nil) -> Bool {
         guard state != .stopped else { return false }
 
         if let attached = self.player {
@@ -239,7 +242,7 @@ final class MediaSession {
         guard player.mediaSession == nil else { return false }
 
         self.player = player
-        localPlayer = player.playbackLocation == .local ? player : nil
+        localPlayer = player.playbackLocation == .local ? player : localFallback
         player.mediaSession = self
         resolve(intent)
 
@@ -319,6 +322,9 @@ final class MediaSession {
         let id = UUID()
         resolutionID = id
         commandError = nil
+        #if os(iOS)
+        castFailure = nil
+        #endif
 
         progressReporter.stop()
         discardUnstartedItem()
@@ -448,6 +454,22 @@ final class MediaSession {
     private func fail(_ error: Error) {
         guard state != .stopped, state != .error else { return }
 
+        #if os(iOS)
+        if let cast = player as? ChromecastMediaPlayer {
+            let failure = error as? CastFailure ?? .preparation
+            if cast.prepareCompatibilityRetry(for: failure, live: item.isLiveStream) {
+                // A fresh negotiation gets its own URL and session. Never advance the resume
+                // position for a LOAD that has only buffered.
+                resolve(intent)
+                return
+            }
+            if canControlPlayback { intent = currentIntent() }
+            castFailure = failure
+            // Leave the user in control of where sound will start after a failed transfer.
+            core.send(\.error, failure)
+            return
+        }
+        #endif
         if let recovery = handoffRecovery {
             handoffRecovery = nil
             resolve(recovery.intent, using: recovery.player)
@@ -555,6 +577,14 @@ final class MediaSession {
 
         setPlaybackRequestStatus(status: playbackRequestStatus == .playing ? .paused : .playing)
     }
+
+    #if os(iOS)
+    func playLocallyAfterCastError() {
+        guard state == .error, castFailure != nil, let localPlayer else { return }
+        ChromecastController.shared.disconnect()
+        resolve(intent, using: localPlayer)
+    }
+    #endif
 
     func retry() {
         guard state == .error else { return }
