@@ -31,10 +31,16 @@ struct VideoPlayer: View {
                 .font(.system(size: 56))
 
             // swiftlint:disable:next nested_l10n
-            Text(L10n.castingTo(mediaSession.player?.displayTitle ?? L10n.unknown))
+            Text(mediaSession.player?.displayTitle ?? "Chromecast")
                 .font(.title2)
 
-            if mediaSession.state == .playback, !mediaSession.playbackState.isReady {
+            if mediaSession.state == .preparing || mediaSession.state == .loadingItem {
+                let retrying = mediaSession.player?.playbackProfile == .chromecastCompatibility
+                Text(retrying ? CastFailure.retrying : (mediaSession.playbackItem == nil ? CastFailure.preparing : CastFailure.loading))
+                    .font(.callout)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            } else if mediaSession.state == .playback, !mediaSession.playbackState.isReady {
                 Text(L10n.castConnectionSuspended)
                     .font(.callout)
             }
@@ -71,9 +77,18 @@ struct VideoPlayer: View {
         }
         .onAppear {
             if mediaSession.player == nil, mediaSession.state != .stopped {
-                mediaSession.attach(player: Defaults[.VideoPlayer.mediaPlayerType].makePlayer())
+                let local = Defaults[.VideoPlayer.mediaPlayerType].makePlayer()
+                #if os(iOS)
+                if ChromecastController.attachSelected(to: mediaSession, fallback: local) { return }
+                #endif
+                mediaSession.attach(player: local)
             }
         }
+        #if os(iOS)
+        .sheet(isPresented: Bindable(viewState).showCastPicker) {
+            CastDestinationSheet(controller: ChromecastController.shared, mediaSession: mediaSession)
+        }
+        #endif
         .prefersStatusBarHidden(!viewState.isPresentingControls)
         .onChange(of: mediaSession.commandError, initial: true) { _, message in
             guard let message else { return }
@@ -107,14 +122,29 @@ struct VideoPlayer: View {
             L10n.error,
             isPresented: .constant(mediaSession.state == .error)
         ) {
+            #if os(iOS)
+            if mediaSession.castFailure != nil {
+                if (mediaSession.player as? ChromecastMediaPlayer)?.isConnected == true {
+                    Button(L10n.retry) { mediaSession.retry() }
+                }
+                Button(CastFailure.playHere) { mediaSession.playLocallyAfterCastError() }
+            } else {
+                Button(L10n.retry) { mediaSession.retry() }
+            }
+            #else
             Button(L10n.retry) { mediaSession.retry() }
+            #endif
 
             Button(L10n.close, role: .cancel) {
                 mediaSession.stop()
                 router.dismiss()
             }
         } message: {
+            #if os(iOS)
+            Text(mediaSession.castFailure?.errorDescription ?? L10n.unableToLoadThisItem)
+            #else
             Text(L10n.unableToLoadThisItem)
+            #endif
         }
         .colorScheme(.dark)
         .trackingFrame(for: .layoutContainer)

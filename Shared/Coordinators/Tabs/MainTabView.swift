@@ -78,7 +78,7 @@ struct MainTabView: View {
                 #if os(iOS)
                 .if(tabCoordinator.tabs.first?.item.id == tab.item.id) { view in
                     view.topBarTrailing {
-                        FirstTabSettingsBarButton()
+                        FirstTabBarButtons()
                     }
                 }
                 #endif
@@ -149,7 +149,7 @@ struct MainTabView: View {
 }
 
 #if os(iOS)
-private struct FirstTabSettingsBarButton: View {
+private struct FirstTabBarButtons: View {
 
     @Injected(\.currentUserSession)
     private var userSession
@@ -161,6 +161,8 @@ private struct FirstTabSettingsBarButton: View {
     var body: some View {
         if router.isRootOfPath,
            let userSession {
+            CastDestinationButton()
+
             SettingsBarButton(userSession: userSession) {
                 router.route(to: .settings)
             }

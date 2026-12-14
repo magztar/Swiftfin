@@ -7,7 +7,6 @@
 //
 
 #if os(iOS)
-import Defaults
 import SwiftUI
 
 extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
@@ -17,47 +16,20 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         @Environment(MediaSession.self)
         private var mediaSession
 
-        @State
-        private var controller: ChromecastController?
+        @Environment(VideoPlayer.ViewState.self)
+        private var viewState
 
-        private var selectedDeviceID: String? {
-            (mediaSession.player as? ChromecastMediaPlayer)?.session.device.uniqueID
-        }
-
-        @ContentBuilder
         var body: some View {
-            Menu(L10n.cast, systemImage: VideoPlayerActionButton.playbackDestination.systemImage) {
-                Button(L10n.playOnThisDevice, systemImage: selectedDeviceID == nil ? "checkmark" : "iphone") {
-                    mediaSession.returnToLocalPlayback()
-                }
-                .disabled(!mediaSession.canReturnToLocalPlayback)
-
-                Divider()
-
-                if let controller, controller.devices.isNotEmpty {
-                    ForEach(controller.devices, id: \.uniqueID) { device in
-                        Button(
-                            device.friendlyName ?? L10n.cast,
-                            systemImage: selectedDeviceID == device.uniqueID ? "checkmark" : "tv"
-                        ) {
-                            controller.select(device, for: mediaSession)
-                        }
-                        .disabled(!mediaSession.canControlPlayback)
-                    }
-                } else {
-                    Text(L10n.noCastDevicesFound)
+            Button {
+                viewState.showCastPicker = true
+            } label: {
+                Label {
+                    Text("Chromecast")
+                } icon: {
+                    CastGlyph(connected: mediaSession.isRemotePlayback)
                 }
             }
-            .onAppear {
-                guard Defaults[.Experimental.chromecast] else { return }
-
-                let controller = ChromecastController.shared
-                self.controller = controller
-                controller.startDiscovery()
-            }
-            .onDisappear {
-                controller?.stopDiscovery()
-            }
+            .accessibilityIdentifier("cast.player.destination")
         }
     }
 }

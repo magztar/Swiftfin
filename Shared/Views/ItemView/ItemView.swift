@@ -190,6 +190,12 @@ struct ItemView: View {
                     Color.clear.frame(width: 0, height: 0)
                 }
             }
+            if provider.item.mediaType == .video || provider.item.type == .series || provider.item.type == .season
+                || provider.item.type == .program || provider.item.type == .liveTvProgram {
+                ToolbarItem(placement: .topBarTrailing) {
+                    CastDestinationButton()
+                }
+            }
         }
         .navigationBarMenuButton(
             isLoading: viewModel.background.is(.refreshing),
